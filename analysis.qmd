@@ -1,0 +1,294 @@
+---
+title: "Clawed frog predation analysis"
+format:
+  html:
+    toc: true
+    code-fold: true
+execute:
+  warning: true
+  message: true
+---
+
+## Question and interpretation
+
+This report compares the recorded event proportion and time to event across
+fish groups (`groepen`) and frog life stages (`stadia`). It assumes that
+`survival = 1` denotes **predation**, and `0` denotes an individual not
+predated by the end of observation. This interpretation is not established by
+the column name alone. Confirm the coding and the meaning of the control event
+with the study protocol before interpreting the results as predation.
+
+## Data and design
+
+```{r}
+#| label: data
+required <- c("ggplot2", "lme4", "emmeans", "survival")
+missing <- required[!vapply(required, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing)) {
+  stop("Install required packages: ", paste(missing, collapse = ", "))
+}
+
+dat <- read.csv("data/data_klauwkikkers.csv")
+columns <- c("stadia", "groepen", "aquarium", "survival", "time_event")
+stopifnot(all(columns %in% names(dat)), !anyNA(dat[columns]))
+stopifnot(all(dat$survival %in% c(0, 1)))
+stopifnot(all(is.finite(dat$time_event)), all(dat$time_event >= 0))
+
+dat$stadia <- factor(dat$stadia, levels = c("ei", "larve", "juveniel"))
+dat$groepen <- factor(dat$groepen,
+                      levels = c("baars", "stekelbaars", "pos", "snoek", "controle"))
+stopifnot(!anyNA(dat$stadia), !anyNA(dat$groepen))
+dat$aquarium <- factor(dat$aquarium)
+dat$event <- dat$survival
+
+str(dat)
+with(dat, table(survival, time_event == 14))
+```
+
+The unnamed first CSV column is an individual row identifier, imported as
+`X`. The data contain `r nrow(dat)` records and
+`r nlevels(dat$aquarium)` aquariums; there are three stages, four fish groups
+and a control group. Each species-stage cell contains 100 observations in
+four aquariums of 25. This grouping matters: observations sharing an aquarium
+are not independent replicates of a treatment.
+
+All `r sum(dat$event == 0)` records coded 0 have time 14, while no events
+occur at 14. This is consistent with administrative right-censoring but does
+not prove it. The time unit and what the control condition represents are not
+documented. One juvenile control record has an event; its cause needs
+clarification.
+
+```{r}
+#| label: design
+cell_summary <- do.call(rbind, lapply(
+  split(dat, list(dat$stadia, dat$groepen), drop = TRUE),
+  function(x) data.frame(stage = as.character(x$stadia[1]),
+                         group = as.character(x$groepen[1]),
+                         n = nrow(x), aquariums = length(unique(x$aquarium)),
+                         events = sum(x$event), event_percent = 100 * mean(x$event))
+))
+rownames(cell_summary) <- NULL
+knitr::kable(cell_summary, digits = 1)
+```
+
+## Recorded event proportions
+
+The bars show the mean aquarium-level event proportion and the points show
+individual aquariums. With equal aquarium sizes, the bar is also the individual
+event proportion. Assuming events are predation, a higher proportion indicates
+more predation within the observation period.
+
+```{r}
+#| label: event-proportions
+#| fig-width: 10
+aquarium_rates <- aggregate(event ~ stadia + groepen + aquarium, dat, mean)
+ggplot2::ggplot(aquarium_rates, ggplot2::aes(groepen, event)) +
+  ggplot2::stat_summary(fun = mean, geom = "col", fill = "steelblue") +
+  ggplot2::geom_point(position = ggplot2::position_jitter(width = 0.1, height = 0,
+                                                         seed = 42), size = 2) +
+  ggplot2::facet_wrap(~stadia) +
+  ggplot2::scale_y_continuous(limits = c(0, 1), labels = scales::label_percent()) +
+  ggplot2::labs(x = "Fish group", y = "Proportion with recorded event",
+                subtitle = "Dots show individual aquariums; controle is the control group") +
+  ggplot2::theme_bw()
+```
+
+The fish ranking differs markedly by stage. For eggs, stekelbaars has 90
+events per 100, versus 2 for snoek; for larvae, snoek has 98 versus 7 for
+stekelbaars. For juveniles, snoek has 92 versus 5 for stekelbaars. These are
+descriptive proportions, not independent samples of 100 aquariums.
+
+### Binomial mixed model
+
+The fish-only model uses a binomial response, a fish-by-stage interaction,
+and an aquarium random intercept. The interaction comparison tests whether
+species differences in event odds depend on stage. Pairwise contrasts are
+conditional odds ratios within each stage, with Holm-adjusted p-values within
+each stage. The control is displayed above but is excluded from fish comparisons.
+
+```{r}
+#| label: binary-model
+fish <- droplevels(subset(dat, groepen != "controle"))
+binary_model <- lme4::glmer(event ~ groepen * stadia + (1 | aquarium),
+                            data = fish, family = binomial)
+binary_no_interaction <- update(binary_model, . ~ . - groepen:stadia)
+summary(binary_model)
+anova(binary_no_interaction, binary_model, test = "Chisq")
+lme4::isSingular(binary_model)
+summary(pairs(emmeans::emmeans(binary_model, ~ groepen | stadia),
+              adjust = "holm"), type = "response")
+```
+
+The fitted interaction comparison gives a chi-square statistic of about 135.6
+on 6 degrees of freedom (*p* < 0.001), consistent with the differing
+descriptive patterns. However, the aquarium random-intercept variance is
+estimated as zero and the fit is singular. This is not proof of no aquarium
+dependence: only four aquariums per cell are available. Model estimates and
+likelihood-ratio tests rely on the binomial and random-effects assumptions,
+independence between aquariums, and adequate replication; sparse cells and
+the boundary fit make their inferential precision uncertain.
+
+## Time to event
+
+Kaplan-Meier curves use events at their observed times and treat 0s as
+right-censored, rather than as events at time 14. The curves are descriptive;
+they do not independently establish a species effect, and their interpretation
+depends on the event coding and censoring assumptions.
+
+```{r}
+#| label: cumulative-events
+#| fig-width: 12
+#| fig-height: 4
+old_par <- par(mfrow = c(1, 3), mar = c(4, 4, 3, 1))
+for (stage in levels(dat$stadia)) {
+  stage_data <- droplevels(dat[dat$stadia == stage, ])
+  km <- survival::survfit(survival::Surv(time_event, event) ~ groepen,
+                          data = stage_data)
+  colors <- seq_along(levels(stage_data$groepen))
+  plot(km, fun = "event", col = colors, lty = colors, mark.time = FALSE,
+       xlab = "Time (units unconfirmed)", ylab = "Cumulative event probability",
+       main = stage, ylim = c(0, 1))
+  legend("topleft", legend = levels(stage_data$groepen), col = colors,
+         lty = colors, cex = 0.7, bty = "n")
+}
+par(old_par)
+```
+
+### Cox model and proportional hazards
+
+The fish-only Cox model includes the interaction and uses cluster-robust
+standard errors for aquariums. Hazard ratios compare instantaneous event
+rates, not probabilities or mean times. Their constant-ratio interpretation
+requires proportional hazards. Valid inference also depends on correctly
+recorded event times, non-informative censoring conditional on the model, and
+independence between aquariums. Cluster-robust inference can be unreliable
+with few independent clusters, especially with just four per cell.
+
+```{r}
+#| label: cox-model
+cox_model <- survival::coxph(survival::Surv(time_event, event) ~
+                               groepen * stadia + cluster(aquarium),
+                             data = fish, ties = "efron", x = TRUE)
+summary(cox_model)
+ph_test <- survival::cox.zph(cox_model)
+ph_test
+```
+
+The global Schoenfeld-residual diagnostic gives *p* =
+`r format.pval(ph_test$table["GLOBAL", "p"], digits = 2)`, indicating evidence
+against proportional hazards. This is a diagnostic rather than proof, and its
+usual test is not a substitute for assessing clustered data. Interpret the
+following constant hazard ratios and their inferential results cautiously.
+The Cox summary's likelihood-ratio and ordinary score tests assume within-
+cluster independence; the robust Wald and robust score tests account for
+clustering asymptotically.
+
+The next table compares fish within each stage and stages within each fish
+group, using the fitted model's cluster-robust covariance matrix. The ratio
+is `first / second`; p-values are Holm-adjusted across all 30 comparisons,
+while the 95% confidence intervals are **not** multiplicity-adjusted.
+
+```{r}
+#| label: cox-comparisons
+cox_contrast <- function(dimension, within, first, second) {
+  if (dimension == "fish species") {
+    first_row <- which(fish$groepen == first & fish$stadia == within)[1]
+    second_row <- which(fish$groepen == second & fish$stadia == within)[1]
+  } else {
+    first_row <- which(fish$stadia == first & fish$groepen == within)[1]
+    second_row <- which(fish$stadia == second & fish$groepen == within)[1]
+  }
+  stopifnot(!is.na(first_row), !is.na(second_row))
+  contrast <- cox_model$x[first_row, ] - cox_model$x[second_row, ]
+  estimate <- sum(contrast * stats::coef(cox_model))
+  se <- sqrt(drop(contrast %*% stats::vcov(cox_model) %*% contrast))
+  data.frame(dimension = dimension, within = within, first = first, second = second,
+             hazard_ratio = exp(estimate), lower_95 = exp(estimate - 1.96 * se),
+             upper_95 = exp(estimate + 1.96 * se),
+             p_value = 2 * stats::pnorm(abs(estimate / se), lower.tail = FALSE))
+}
+
+comparisons <- list()
+for (stage in levels(fish$stadia)) {
+  species_pairs <- utils::combn(levels(fish$groepen), 2)
+  for (i in seq_len(ncol(species_pairs))) {
+    comparisons[[length(comparisons) + 1]] <-
+      cox_contrast("fish species", stage, species_pairs[1, i], species_pairs[2, i])
+  }
+}
+for (species in levels(fish$groepen)) {
+  stage_pairs <- utils::combn(levels(fish$stadia), 2)
+  for (i in seq_len(ncol(stage_pairs))) {
+    comparisons[[length(comparisons) + 1]] <-
+      cox_contrast("life stage", species, stage_pairs[1, i], stage_pairs[2, i])
+  }
+}
+time_comparisons <- do.call(rbind, comparisons)
+time_comparisons$p_holm <- stats::p.adjust(time_comparisons$p_value, method = "holm")
+knitr::kable(time_comparisons, digits = 4)
+```
+
+### Restricted mean event-free time
+
+An alternative descriptive summary is mean event-free time through time 14,
+which does **not** require proportional hazards. Because every non-event is
+recorded at 14 and all events occur by 14, the mean recorded time is the
+restricted mean in each cell under the assumed coding. Aquarium means are
+averaged to give equal weight to aquariums. Differences below are first minus
+second; they are descriptive and have no confidence intervals or hypothesis
+tests. The 14-unit horizon and event interpretation must be verified.
+
+```{r}
+#| label: restricted-means
+tau <- 14
+if (any(fish$time_event > tau) || any(fish$event == 0 & fish$time_event != tau)) {
+  stop("Restricted means require non-events to be followed to time 14.")
+}
+aquarium_times <- aggregate(time_event ~ stadia + groepen + aquarium, fish, mean)
+restricted_means <- aggregate(time_event ~ stadia + groepen, aquarium_times, mean)
+names(restricted_means)[3] <- "restricted_mean_time"
+knitr::kable(restricted_means, digits = 2)
+
+restricted_mean <- function(species, stage) {
+  value <- restricted_means$restricted_mean_time[
+    restricted_means$groepen == species & restricted_means$stadia == stage
+  ]
+  stopifnot(length(value) == 1)
+  value
+}
+time_comparisons$restricted_mean_difference <- vapply(
+  seq_len(nrow(time_comparisons)), function(i) {
+    comparison <- time_comparisons[i, ]
+    if (comparison$dimension == "fish species") {
+      restricted_mean(comparison$first, comparison$within) -
+        restricted_mean(comparison$second, comparison$within)
+    } else {
+      restricted_mean(comparison$within, comparison$first) -
+        restricted_mean(comparison$within, comparison$second)
+    }
+  }, numeric(1)
+)
+knitr::kable(time_comparisons[c("dimension", "within", "first", "second",
+                               "restricted_mean_difference")], digits = 2)
+```
+
+For example, the restricted mean for eggs is approximately 7.83 time units
+with stekelbaars and 13.77 with snoek; for larvae it is 13.58 and 8.18,
+respectively. These results suggest the ordering changes by stage, but do not
+establish uncertainty for those differences.
+
+## Remaining prerequisites and limitations
+
+- Confirm whether `1` means predation, whether all non-events were observed
+  until time 14, the time unit, and the control condition and event cause.
+  Informative censoring or competing causes would change the interpretation.
+- Confirm treatment allocation, whether aquariums are independent, and whether
+  aquarium IDs are unique across the experiment. Shared fish or changing prey
+  availability could cause dependencies beyond a simple random intercept.
+- Four aquariums per cell and sparse events (for example, two egg events with
+  snoek) limit the reliability of asymptotic tests. The singular binomial fit
+  and non-proportional hazards further constrain inference.
+- With the protocol confirmed, consider an aquarium-level restricted-mean
+  comparison or an appropriate time-varying-effects model. Uncertainty should
+  reflect aquarium-level replication; the restricted-mean table here is
+  descriptive only. Neither method requires normally distributed event times.

@@ -55,3 +55,6 @@ src/*.so
 src/*.dll
 .Rproj.user
 .Rproj.user
+
+/.quarto/
+**/*.quarto_ipynb
